@@ -1,0 +1,31 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.*
+config.local.*
+
+# Dependencies & Build
+node_modules/
+dist/
+build/
+
+# Python / Tooling
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Logs & Temp
+*.log
+*.tmp
+*.bak
+*.swp
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+*.sublime-*

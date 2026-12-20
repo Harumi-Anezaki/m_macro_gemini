@@ -6,7 +6,7 @@ A Tampermonkey userscript that saves a Gemini conversation to a Notion database 
 
 ## Features
 
-- **Save the whole conversation (`Sync`)**: Scrolls back through the history automatically and saves the open conversation to a Notion page.
+- **Save the whole conversation (`Sync`)**: Scrolls back through the history automatically and saves the open conversation to a Notion page prefixed with `[gemini] `.
 - **Adds only what is new**: Click `Sync` again on a saved conversation to append just the messages added since the last save to the same page.
 - **Keeps formatting**: Converts headings, lists, tables, code blocks, quotes, bold text, links and more to their Notion equivalents.
 - **Handles long conversations**: Splits large responses into toggles to avoid errors caused by Notion's size limits.

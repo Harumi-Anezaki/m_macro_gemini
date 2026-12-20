@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         m_macro_gemini
 // @namespace    http://tampermonkey.net/
-// @version      6.5
+// @version      6.6
 // @description  巨大なテキストを自動で階層トグルにパッキングし、Notionの413エラーを回避して保存する完全版
 // @author       You
 // @match        https://gemini.google.com/*
@@ -29,6 +29,7 @@
     const API_BASE = "https://api.notion.com/v1";
     const ENDPOINT_PAGES = API_BASE + "/pages";
     const ENDPOINT_BLOCKS = API_BASE + "/blocks/";
+    const PAGE_TITLE_PREFIX = "[gemini] ";
 
     // Gemini はアカウントによって、従来の画面と新しい画面のどちらかを配信する
     const LEGACY_TURN_SELECTOR = 'user-query, model-response';
@@ -903,9 +904,10 @@
                 savedChat.turnKeys.push(...changedKeys);
             } else {
                 const databaseId = GM_getValue(STORAGE_NOTION_DATABASE, '');
+                const pageTitle = PAGE_TITLE_PREFIX + (chatTitle || "Gemini Chat");
                 const pagePayload = {
                     parent: { database_id: databaseId },
-                    properties: { "title": { title: [{ text: { content: chatTitle || "Gemini Chat" } }] } }
+                    properties: { "title": { title: [{ text: { content: pageTitle } }] } }
                 };
                 const pageRes = await fetchNotionAPI(ENDPOINT_PAGES, "POST", pagePayload);
                 const pageId = String(pageRes.id).trim();

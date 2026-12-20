@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         m_macro_gemini
 // @namespace    http://tampermonkey.net/
-// @version      6.3
+// @version      6.4
 // @description  巨大なテキストを自動で階層トグルにパッキングし、Notionの413エラーを回避して保存する完全版
 // @author       You
 // @match        https://gemini.google.com/*
@@ -23,6 +23,8 @@
     // Tampermonkey ストレージに保存する時の項目名（値そのものはコードに書かない）
     const STORAGE_NOTION_TOKEN = 'notion_api_key';
     const STORAGE_NOTION_DATABASE = 'notion_database_id';
+    // 会話ごとの保存先ページと保存済みの発言の記録（この後ろに会話IDを付ける）
+    const STORAGE_SAVED_CHAT_PREFIX = 'notion_saved_chat_';
 
     const API_BASE = "https://api.notion.com/v1";
     const ENDPOINT_PAGES = API_BASE + "/pages";
@@ -32,10 +34,16 @@
     const LEGACY_TURN_SELECTOR = 'user-query, model-response';
     const NEW_TURN_SELECTOR = '[data-test-id="user-query"], [data-test-id="model-response"]';
 
+    // モデル選択メニューに表示される名前（表示言語が日本語の場合）
+    const MODEL_NAME = 'Neon';
+    const THINKING_MENU_NAME = '思考レベル';
+    const THINKING_LEVEL_NAME = '高';
+    const MENU_ITEM_SELECTOR = 'gem-menu-item, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
+
     let isSyncing = false;
+    let isSwitchingModel = false;
     let totalSyncTurns = 0;
     let currentSyncTurns = 0;
-    let currentNotionPageId = '';
     let currentNotionPageUrl = '';
 
     // ==========================================
@@ -101,6 +109,47 @@
     }
 
     // ==========================================
+    // 🗂️ 保存済みの会話の記録 (Tampermonkey ストレージ)
+    // ==========================================
+    // URLに会話IDがない画面では空文字を返す（記録を使わず、毎回新しいページに保存する）
+    function getConversationId() {
+        const match = location.pathname.match(/\/(?:app|gem\/[^/]+)\/([^/]+)/);
+        return match ? match[1] : '';
+    }
+
+    function storeSavedChat(conversationId, savedChat) {
+        if (conversationId) GM_setValue(STORAGE_SAVED_CHAT_PREFIX + conversationId, savedChat);
+    }
+
+    // 追記できる保存先があれば記録を返す。ページが削除済みの場合や、保存先のデータベースを変えた場合は null を返す
+    async function findSavedChat(conversationId) {
+        const savedChat = conversationId ? GM_getValue(STORAGE_SAVED_CHAT_PREFIX + conversationId, null) : null;
+        if (!savedChat || savedChat.databaseId !== GM_getValue(STORAGE_NOTION_DATABASE, '')) return null;
+        try {
+            const page = await fetchNotionAPI(ENDPOINT_PAGES + "/" + savedChat.pageId, "GET");
+            return page.archived || page.in_trash ? null : savedChat;
+        } catch (e) {
+            if (e.status === 404) return null;
+            throw e;
+        }
+    }
+
+    // 発言を見分けるための短い値を作る。本文そのものは記録に残さない。同じ文面の発言は「会話内で何件目か」で区別する
+    async function getTurnKeys(turns) {
+        const countByHash = new Map();
+        const turnKeys = [];
+        for (const { role, text } of turns) {
+            const source = new TextEncoder().encode(`${role}:${text.replace(/\s+/g, '')}`);
+            const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', source));
+            const hash = Array.from(digest.slice(0, 8), byte => byte.toString(16).padStart(2, '0')).join('');
+            const count = (countByHash.get(hash) || 0) + 1;
+            countByHash.set(hash, count);
+            turnKeys.push(`${hash}:${count}`);
+        }
+        return turnKeys;
+    }
+
+    // ==========================================
     // 🎨 UI・通知関連
     // ==========================================
     function initUI() {
@@ -116,7 +165,7 @@
         const syncBtn = document.createElement('button');
         syncBtn.id = 'gemini-notion-sync-btn';
         syncBtn.innerText = 'Sync';
-        syncBtn.title = '上まで自動スクロールして全履歴をNotionに保存します';
+        syncBtn.title = '上まで自動スクロールして全履歴を読み取り、未保存の発言をNotionに保存します';
         syncBtn.style.cssText = `
             background-color: #fbbc04; color: #000; border: none; border-radius: 8px;
             padding: 12px 20px; font-size: 14px; font-weight: bold; cursor: pointer;
@@ -192,8 +241,8 @@
 
         const proBtn = document.createElement('button');
         proBtn.id = 'gemini-notion-pro-btn';
-        proBtn.innerText = 'Pro拡張';
-        proBtn.title = 'Gemini 3.1 Pro (思考レベル: 拡張) に自動切り替えします';
+        proBtn.innerText = `${MODEL_NAME} ${THINKING_LEVEL_NAME}`;
+        proBtn.title = `モデルを ${MODEL_NAME}、思考レベルを「${THINKING_LEVEL_NAME}」に切り替えます`;
         proBtn.style.cssText = `
             background-color: #d93025; color: white; border: none; border-radius: 8px;
             padding: 12px 20px; font-size: 14px; font-weight: bold; cursor: pointer;
@@ -204,7 +253,7 @@
         proBtn.addEventListener('mouseup', () => proBtn.style.transform = 'scale(1)');
         proBtn.addEventListener('mouseenter', () => proBtn.style.backgroundColor = '#b3261e');
         proBtn.addEventListener('mouseleave', () => proBtn.style.backgroundColor = '#d93025');
-        proBtn.addEventListener('click', switchModeToPro);
+        proBtn.addEventListener('click', switchToNeonHigh);
 
         container.appendChild(syncBtn);
         container.appendChild(proBtn);
@@ -761,7 +810,6 @@
 
         const linkBtn = document.getElementById('gemini-notion-link-btn');
         if (linkBtn) linkBtn.style.display = 'none';
-        currentNotionPageId = '';
         currentNotionPageUrl = '';
 
         const scrollContainer = getChatScrollContainer();
@@ -771,7 +819,19 @@
             return;
         }
 
+        // 読み取り中に別の会話へ移ると、その会話の発言が混ざるため、開始時の会話を覚えておく
+        const conversationId = getConversationId();
+        const startPath = location.pathname;
+        const hasLeftChat = () => location.pathname !== startPath;
+        const stopByLeaving = () => {
+            showToast("別の会話に移動したため、保存を中止しました", true);
+            isSyncing = false;
+            updateProgressUI();
+        };
+
         isSyncing = true;
+        totalSyncTurns = 0;
+        currentSyncTurns = 0;
         updateProgressUI();
 
         showToast("過去の履歴を展開しています。タブを閉じないでください...");
@@ -782,6 +842,7 @@
         while (true) {
             scrollContainer.scrollTop = 0;
             await new Promise(r => setTimeout(r, 1500));
+            if (hasLeftChat()) { stopByLeaving(); return; }
             if (scrollContainer.scrollHeight === lastHeight) {
                 stuckCount++;
                 if (stuckCount >= 2) break;
@@ -823,6 +884,7 @@
             scrollContainer.scrollTop += scrollAmount;
 
             await new Promise(r => setTimeout(r, 600));
+            if (hasLeftChat()) { stopByLeaving(); return; }
 
             if (Math.abs(scrollContainer.scrollTop - currentScroll) < 5) {
                 stuckCount++;
@@ -840,28 +902,59 @@
             return;
         }
 
-        totalSyncTurns = extractedTurns.length;
-        currentSyncTurns = 0;
-        updateProgressUI();
+        const chatTitle = getChatTitle(extractedTurns[0].text);
 
-        showToast(`${totalSyncTurns} 件のやり取りの送信を開始します...`);
-
-        let isPageCreated = false;
+        let isPageReady = false;
         try {
-            const chatTitle = getChatTitle(extractedTurns[0].text);
+            const turnKeys = await getTurnKeys(extractedTurns);
+            let savedChat = await findSavedChat(conversationId);
+            const isAppending = Boolean(savedChat);
 
-            const pagePayload = {
-                parent: { database_id: GM_getValue(STORAGE_NOTION_DATABASE, '') },
-                properties: { "title": { title: [{ text: { content: chatTitle || "Gemini Chat" } }] } }
-            };
-            const pageRes = await fetchNotionAPI(ENDPOINT_PAGES, "POST", pagePayload);
-            isPageCreated = true;
-            currentNotionPageId = String(pageRes.id).trim();
-            currentNotionPageUrl = pageRes.url || `https://www.notion.so/${currentNotionPageId.replace(/-/g, '')}`;
+            // 保存済みの発言のうち最も後ろにあるものを探し、その次から追記する
+            let startIndex = 0;
+            let changedCount = 0;
+            if (isAppending) {
+                const savedKeys = new Set(savedChat.turnKeys);
+                startIndex = turnKeys.length;
+                while (startIndex > 0 && !savedKeys.has(turnKeys[startIndex - 1])) startIndex--;
 
-            if (linkBtn) linkBtn.style.display = 'flex';
+                // 保存後に内容が変わった途中の発言は追記しない。同じ通知を繰り返さないよう、確認済みとして記録する
+                const changedKeys = turnKeys.slice(0, startIndex).filter(key => !savedKeys.has(key));
+                changedCount = changedKeys.length;
+                savedChat.turnKeys.push(...changedKeys);
+            } else {
+                const databaseId = GM_getValue(STORAGE_NOTION_DATABASE, '');
+                const pagePayload = {
+                    parent: { database_id: databaseId },
+                    properties: { "title": { title: [{ text: { content: chatTitle || "Gemini Chat" } }] } }
+                };
+                const pageRes = await fetchNotionAPI(ENDPOINT_PAGES, "POST", pagePayload);
+                const pageId = String(pageRes.id).trim();
+                savedChat = {
+                    databaseId: databaseId,
+                    pageId: pageId,
+                    pageUrl: pageRes.url || `https://www.notion.so/${pageId.replace(/-/g, '')}`,
+                    turnKeys: []
+                };
+            }
+            storeSavedChat(conversationId, savedChat);
+            isPageReady = true;
 
-            for (const turn of extractedTurns) {
+            if (linkBtn && !hasLeftChat()) {
+                currentNotionPageUrl = savedChat.pageUrl;
+                linkBtn.style.display = 'flex';
+            }
+
+            totalSyncTurns = extractedTurns.length - startIndex;
+            updateProgressUI();
+            if (totalSyncTurns > 0) {
+                showToast(isAppending
+                    ? `保存済みのページに ${totalSyncTurns} 件のやり取りを追記します...`
+                    : `${totalSyncTurns} 件のやり取りの送信を開始します...`);
+            }
+
+            for (let i = startIndex; i < extractedTurns.length; i++) {
+                const turn = extractedTurns[i];
                 const toggleBlock = {
                     object: "block",
                     type: "toggle",
@@ -871,7 +964,7 @@
                     }
                 };
 
-                const toggleRes = await fetchNotionAPI(ENDPOINT_BLOCKS + currentNotionPageId + "/children", "PATCH", { children: [toggleBlock] });
+                const toggleRes = await fetchNotionAPI(ENDPOINT_BLOCKS + savedChat.pageId + "/children", "PATCH", { children: [toggleBlock] });
                 const toggleId = toggleRes.results[0].id;
 
                 let childrenBlocks = convertMarkdownToNotionBlocks(turn.text);
@@ -881,15 +974,25 @@
 
                 await appendBlocksRecursively(toggleId, childrenBlocks);
 
+                // 途中で失敗しても次回は続きから追記できるよう、1件ごとに記録する
+                savedChat.turnKeys.push(turnKeys[i]);
+                storeSavedChat(conversationId, savedChat);
+
                 currentSyncTurns++;
                 updateProgressUI();
             }
-            showToast("✅ 全ての同期が完了しました！");
+
+            const doneMessage = totalSyncTurns > 0 ? "✅ 全ての同期が完了しました！" : "✅ 新しい発言はありません。保存済みのページは最新です。";
+            if (changedCount > 0) {
+                showToast(`${doneMessage}\n途中の ${changedCount} 件は前回の保存後に内容が変わっていますが、追記していません。`, false, 10000);
+            } else {
+                showToast(doneMessage);
+            }
         } catch (e) {
             console.error(e);
             if (e.status === 401 || e.status === 403) {
                 showToast("🚨 Notion APIキーが無効か、権限が足りません。Tampermonkey メニューの「Notion APIキーを設定／変更」から設定し直してください。", true, 10000);
-            } else if (!isPageCreated && e.status === 404) {
+            } else if (!isPageReady && e.status === 404) {
                 showToast("🚨 保存先のデータベースが見つかりません。データベースIDと、インテグレーションがデータベースに接続されているかを確認してください。", true, 10000);
             } else {
                 showToast("🚨 同期中にエラーが発生しました。コンソールを確認してください。", true);
@@ -900,42 +1003,125 @@
         updateProgressUI();
     }
 
-    async function switchModeToPro() {
-        const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+    // ==========================================
+    // 🧠 モデルと思考レベルの切り替え
+    // ==========================================
+    async function waitFor(find, timeout = 3000) {
+        const deadline = Date.now() + timeout;
+        while (true) {
+            const result = find();
+            if (result) return result;
+            if (Date.now() >= deadline) return null;
+            await new Promise(r => setTimeout(r, 100));
+        }
+    }
 
-        const clickEl = (selector) => {
-            const el = document.querySelector(selector);
-            if (el) { el.click(); return true; }
-            return false;
-        };
+    // 要素内の文字を、表示のまとまり（テキストノード）ごとに分けて返す
+    function getTextParts(element) {
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        const parts = [];
+        while (walker.nextNode()) {
+            const text = walker.currentNode.textContent.trim();
+            // アイコンは文字として入っていることがあるため除く
+            if (text && !walker.currentNode.parentElement.closest('mat-icon, [aria-hidden="true"]')) parts.push(text);
+        }
+        return parts;
+    }
 
-        const clickElByText = (selector, text) => {
-            const elements = document.querySelectorAll(selector);
-            for (const el of elements) {
-                if (el.textContent.includes(text)) {
-                    el.click(); return true;
-                }
+    function isVisible(element) {
+        return element.getClientRects().length > 0;
+    }
+
+    function findModelMenuButton() {
+        const legacyBtn = document.querySelector('button[data-test-id="bard-mode-menu-button"]');
+        if (legacyBtn) return legacyBtn;
+
+        // 専用の属性がない画面では、入力欄から外側へたどり、最初に見つかる文字付きのメニューボタンを使う
+        const editors = Array.from(document.querySelectorAll('[contenteditable="true"], textarea'))
+            .filter(el => isVisible(el) && !el.closest(`${LEGACY_TURN_SELECTOR}, ${NEW_TURN_SELECTOR}`));
+        for (const editor of editors) {
+            for (let area = editor.parentElement; area && area !== document.body; area = area.parentElement) {
+                const buttons = Array.from(area.querySelectorAll('button[aria-haspopup]'))
+                    .filter(el => isVisible(el) && getTextParts(el).length > 0);
+                if (buttons.length > 0) return buttons.find(el => el.textContent.includes(MODEL_NAME)) || buttons[buttons.length - 1];
             }
-            return false;
+        }
+        return null;
+    }
+
+    // 「低」の説明文にも「高速」とあるため、部分一致ではなく、文字のまとまりが完全に一致する項目を探す
+    function findMenuItem(name, excludedName = '') {
+        return Array.from(document.querySelectorAll(MENU_ITEM_SELECTOR)).find(el => {
+            const parts = getTextParts(el);
+            return isVisible(el) && parts.includes(name) && !parts.includes(excludedName);
+        });
+    }
+
+    async function switchToNeonHigh() {
+        if (isSwitchingModel) return;
+        isSwitchingModel = true;
+        try {
+            await selectModelAndThinkingLevel();
+        } finally {
+            isSwitchingModel = false;
+        }
+    }
+
+    async function selectModelAndThinkingLevel() {
+        const targetName = `${MODEL_NAME} ${THINKING_LEVEL_NAME}`;
+        const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+        const isModelSelected = () => Boolean(findModelMenuButton()?.textContent.includes(MODEL_NAME));
+        const isTargetSelected = () => isModelSelected() && findModelMenuButton().textContent.includes(THINKING_LEVEL_NAME);
+        const closeMenu = () => {
+            const menuBtn = findModelMenuButton();
+            if (menuBtn && menuBtn.getAttribute('aria-expanded') === 'true') menuBtn.click();
+        };
+        // メニューが閉じていれば開き、指定した項目が表示されるまで待つ
+        const openMenuAndFind = (name) => {
+            if (!findMenuItem(name)) findModelMenuButton()?.click();
+            return waitFor(() => findMenuItem(name));
+        };
+        const stopByMissing = (name) => {
+            closeMenu();
+            showToast(`「${name}」が見つかりませんでした`, true);
         };
 
-        const menuBtnSelector = 'button[data-test-id="bard-mode-menu-button"]';
-
-        showToast("Proモード（拡張思考）に切り替えています...");
-
-        if (!clickEl(menuBtnSelector)) {
+        if (!findModelMenuButton()) {
             showToast("モデル選択メニューが見つかりません", true);
             return;
         }
-        await wait(400);
-
-        const clicked = clickElByText('gem-menu-item', '強化版思考モード');
-        if (!clicked) {
-            showToast("「強化版思考モード」が見つかりませんでした", true);
+        if (isTargetSelected()) {
+            showToast(`すでに ${targetName} になっています`);
+            return;
         }
-        await wait(400);
+        showToast(`${targetName} に切り替えています...`);
 
-        showToast("切り替えが完了しました！");
+        if (!isModelSelected()) {
+            const modelItem = await openMenuAndFind(MODEL_NAME);
+            if (!modelItem) { stopByMissing(MODEL_NAME); return; }
+            modelItem.click();
+            // モデルを選ぶとメニューが閉じる場合があるため、閉じ終わるのを待つ
+            await wait(400);
+        }
+
+        if (!isTargetSelected()) {
+            const thinkingItem = await openMenuAndFind(THINKING_MENU_NAME);
+            if (!thinkingItem) { stopByMissing(THINKING_MENU_NAME); return; }
+            thinkingItem.click();
+
+            // 「思考レベル」の項目にも現在のレベル名が表示されるため除外する
+            const levelItem = await waitFor(() => findMenuItem(THINKING_LEVEL_NAME, THINKING_MENU_NAME));
+            if (!levelItem) { stopByMissing(THINKING_LEVEL_NAME); return; }
+            levelItem.click();
+        }
+
+        const isDone = await waitFor(isTargetSelected);
+        closeMenu();
+        if (isDone) {
+            showToast(`${targetName} に切り替えました`);
+        } else {
+            showToast(`${targetName} に切り替わったか確認できませんでした。モデルの表示を確認してください。`, true);
+        }
     }
 
     let lastUrl = location.href;
@@ -945,12 +1131,13 @@
             lastUrl = url;
             const linkBtn = document.getElementById('gemini-notion-link-btn');
             if (linkBtn) linkBtn.style.display = 'none';
-            currentNotionPageId = '';
             currentNotionPageUrl = '';
-            totalSyncTurns = 0;
-            currentSyncTurns = 0;
-            isSyncing = false;
-            updateProgressUI();
+            // 同期中は syncEntireChat が状態を管理する（ここで初期化すると、二重に実行できてしまう）
+            if (!isSyncing) {
+                totalSyncTurns = 0;
+                currentSyncTurns = 0;
+                updateProgressUI();
+            }
         }
     }).observe(document, { subtree: true, childList: true });
 

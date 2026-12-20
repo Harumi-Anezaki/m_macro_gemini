@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         m_macro_gemini
 // @namespace    http://tampermonkey.net/
-// @version      6.4
+// @version      6.5
 // @description  巨大なテキストを自動で階層トグルにパッキングし、Notionの413エラーを回避して保存する完全版
 // @author       You
 // @match        https://gemini.google.com/*
@@ -414,6 +414,8 @@
 
         const isLegacyTurn = turnEl.matches(LEGACY_TURN_SELECTOR);
         const clone = turnEl.cloneNode(true);
+        // 画面外の発言に付く content-visibility: auto による描画の省略を解除する
+        clone.style.setProperty('content-visibility', 'visible', 'important');
         sandbox.appendChild(clone);
 
         clone.querySelectorAll('button, mat-icon, .conversation-actions-container, .extension-icon').forEach(el => el.remove());
@@ -836,64 +838,41 @@
 
         showToast("過去の履歴を展開しています。タブを閉じないでください...");
 
-        let lastHeight = scrollContainer.scrollHeight;
+        let lastTurnCount = getChatTurns().length;
         let stuckCount = 0;
+        let retryAtTopCount = 0;
 
         while (true) {
             scrollContainer.scrollTop = 0;
             await new Promise(r => setTimeout(r, 1500));
             if (hasLeftChat()) { stopByLeaving(); return; }
-            if (scrollContainer.scrollHeight === lastHeight) {
+            const turnCount = getChatTurns().length;
+            if (turnCount !== lastTurnCount) {
+                stuckCount = 0;
+                retryAtTopCount = 0;
+                lastTurnCount = turnCount;
+            } else if (scrollContainer.scrollTop > 5 && retryAtTopCount < 3) {
+                // 読み込み直後の位置補正や手動スクロールで先頭から離れた場合は、もう一度先頭へ戻す
+                retryAtTopCount++;
+            } else {
                 stuckCount++;
                 if (stuckCount >= 2) break;
-            } else {
-                stuckCount = 0;
-                lastHeight = scrollContainer.scrollHeight;
             }
         }
 
-        let extractedTurns = [];
-        let seenContent = new Set();
+        // 先頭まで読み込むと全発言が DOM 上に揃うため、下へ段階スクロールせず先頭から順に1回で読み取る
+        const extractedTurns = [];
+        getChatTurns().forEach(turn => {
+            const role = getTurnRole(turn);
+            const text = extractTurnText(turn, role);
+            if (text) extractedTurns.push({ role, text });
+        });
 
-        scrollContainer.scrollTop = 0;
-        let currentScroll = scrollContainer.scrollTop;
-        stuckCount = 0;
-
-        while (true) {
-            const turns = getChatTurns();
-            const countInView = new Map();
-
-            turns.forEach(turn => {
-                const role = getTurnRole(turn);
-                const text = extractTurnText(turn, role);
-                if (!text) return;
-
-                // 同じ文面の発言も別々に保存するため、「画面内で何件目か」を含めて重複を判定する
-                const content = `${role}:${text}`;
-                const count = (countInView.get(content) || 0) + 1;
-                countInView.set(content, count);
-
-                const contentKey = `${count}:${content}`;
-                if (!seenContent.has(contentKey)) {
-                    seenContent.add(contentKey);
-                    extractedTurns.push({ role, text });
-                }
-            });
-
-            const scrollAmount = scrollContainer.clientHeight > 0 ? scrollContainer.clientHeight * 2.0 : 1600;
-            scrollContainer.scrollTop += scrollAmount;
-
-            await new Promise(r => setTimeout(r, 600));
-            if (hasLeftChat()) { stopByLeaving(); return; }
-
-            if (Math.abs(scrollContainer.scrollTop - currentScroll) < 5) {
-                stuckCount++;
-                if (stuckCount >= 3) break;
-            } else {
-                stuckCount = 0;
-            }
-            currentScroll = scrollContainer.scrollTop;
-        }
+        // 画面を最新の発言（末尾）へ戻す。content-visibility による高さの再計算にも対応する
+        scrollContainer.scrollTop = scrollContainer.scrollHeight;
+        requestAnimationFrame(() => {
+            if (!hasLeftChat()) scrollContainer.scrollTop = scrollContainer.scrollHeight;
+        });
 
         if (extractedTurns.length === 0) {
             showToast("同期する履歴が見つかりませんでした", true);
